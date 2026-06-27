@@ -1,0 +1,429 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0
+//@version=6
+
+// =============================================================================
+//  HTF iFVG Bias Engine
+// -----------------------------------------------------------------------------
+//  Indicateur (PAS une stratégie) qui définit un BIAIS directionnel
+//  (Bullish / Bearish / Neutral) à partir du dernier IFVG confirmé à la clôture
+//  sur la timeframe choisie (timeframe du graphique ou HTF via request.security).
+//
+//  - Aucun signal d'achat/vente. Aucune prédiction. Aucun repaint.
+//  - FVG détectés wick-to-wick sur 3 bougies CLÔTURÉES.
+//  - Inversion (FVG -> IFVG) confirmée UNIQUEMENT par une CLÔTURE complète
+//    de l'autre côté de la borne opposée (jamais une mèche).
+//  - Le biais ne change qu'à la confirmation d'un nouvel IFVG opposé.
+//
+//  Voir le bloc "EXPLICATION" en bas du fichier pour le détail de la logique.
+// =============================================================================
+
+indicator(title = "HTF iFVG Bias Engine", shorttitle = "iFVG Bias", overlay = true,
+     max_boxes_count = 500, max_labels_count = 500, max_lines_count = 50)
+
+// =============================================================================
+//  INPUTS UTILISATEUR
+// =============================================================================
+gTF   = "Timeframe de biais"
+tfOpt = input.string("Current chart timeframe", "Bias timeframe",
+     options = ["Current chart timeframe", "15", "60", "240", "D", "W"], group = gTF)
+
+gDISP = "Affichage"
+showBg        = input.bool(true,  "Show background bias color", group = gDISP)
+showLabels    = input.bool(true,  "Show confirmation labels",   group = gDISP)
+showBoxes     = input.bool(true,  "Show IFVG boxes",            group = gDISP)
+showInvalBox  = input.bool(false, "Show invalidated IFVG boxes", group = gDISP)
+maxBoxes      = input.int(20,     "Max IFVG boxes to display", minval = 1, maxval = 200, group = gDISP)
+showTable     = input.bool(true,  "Show info table",            group = gDISP)
+
+gFILT = "Filtres FVG"
+useMinSize    = input.bool(false, "Minimum FVG size filter (off by default)", group = gFILT)
+minTicks      = input.int(0,      "Minimum FVG size in ticks", minval = 0, group = gFILT)
+
+gLOGIC = "Logique / Comportement"
+neutralBeforeFirst = input.bool(true,  "Neutral before first IFVG",          group = gLOGIC)
+hideFvgBeforeInv   = input.bool(true,  "Hide FVG before inversion",          group = gLOGIC)
+showOrigFvg        = input.bool(false, "Show original FVG before inversion",  group = gLOGIC)
+
+// La timeframe réellement utilisée pour le calcul du biais.
+// "Current chart timeframe" => on calcule sur la timeframe du graphique.
+biasTF = tfOpt == "Current chart timeframe" ? timeframe.period : tfOpt
+
+// On dessine les FVG d'origine (avant inversion) seulement si demandé ET si on
+// ne les cache pas. Par défaut : cachés (hideFvgBeforeInv = true).
+drawPreFVG = showOrigFvg and not hideFvgBeforeInv
+
+// =============================================================================
+//  COULEURS
+// =============================================================================
+colBull   = color.new(#2962ff, 0)     // bleu  = bullish IFVG / biais haussier
+colBear   = color.new(#ff8a00, 0)     // orange = bearish IFVG / biais baissier
+ifBgBull  = color.new(#2962ff, 84)    // remplissage box bullish IFVG (bleu discret)
+ifBgBear  = color.new(#ff8a00, 84)    // remplissage box bearish IFVG (orange discret)
+fvgBg     = color.new(color.gray, 90) // remplissage FVG d'origine (gris discret)
+
+// =============================================================================
+//  TYPES (états)
+// =============================================================================
+// FVG classique en attente d'inversion.
+type FVG
+    string kind          // "bull" | "bear"
+    int    seq           // index de création (ordre chronologique stable)
+    float  bottom        // borne basse wick-to-wick
+    float  top           // borne haute wick-to-wick
+    int    createdTime   // heure d'ouverture de la bougie qui complète le FVG
+    box    bx            // box optionnelle (na si non dessinée)
+
+// IFVG = FVG inversé, confirmé à la clôture.
+type IFVG
+    string kind          // POLARITÉ après inversion : "bull" | "bear"
+    int    originSeq     // seq du FVG d'origine (sert au tie-break de récence)
+    float  bottom        // mêmes bornes que le FVG d'origine
+    float  top
+    int    confirmTime   // heure d'ouverture de la bougie de confirmation
+    bool   active        // true tant que non invalidé
+    box    bx            // box optionnelle
+
+// =============================================================================
+//  ÉTAT PERSISTANT (var)
+// =============================================================================
+var array<FVG>  fvgs  = array.new<FVG>()    // FVG actifs en attente d'inversion
+var array<IFVG> ifvgs = array.new<IFVG>()   // IFVG (pour le dessin / l'historique)
+
+// BiasState
+var string biasState     = "neutral"        // "bull" | "bear" | "neutral"
+var bool   hadIfvg       = false            // a-t-on déjà eu au moins un IFVG ?
+var string lastIfvgKind  = "na"             // "bull" | "bear" | "na"
+var float  lastIfvgBot   = na
+var float  lastIfvgTop   = na
+var int    lastIfvgTime  = na
+var string lastIfvgStat  = "na"             // "active" | "invalidated" | "na"
+var int    lastIfvgSeq   = na               // originSeq du dernier IFVG (suivi statut)
+
+// Registre à décalage des 3 dernières bougies CLÔTURÉES de la bias TF.
+var float pH1 = na, pH2 = na                // high 1-back / 2-back
+var float pL1 = na, pL2 = na                // low  1-back / 2-back
+var int   barsSeen   = 0
+var int   seqCounter = 0
+
+// =============================================================================
+//  DONNÉES HTF NON-REPAINTING
+// -----------------------------------------------------------------------------
+//  On récupère l'OHLC + heure de la DERNIÈRE bougie CLÔTURÉE de la bias TF.
+//  Astuce non-repaint : on lit les valeurs décalées de [1] (bougie close) avec
+//  lookahead_off. Ainsi, même sur la bougie HTF en cours, on ne lit que la
+//  dernière bougie CLÔTURÉE -> jamais de bougie en cours, jamais de futur.
+//  (Aucun barstate.isconfirmed n'est utilisé à l'intérieur de request.security.)
+// =============================================================================
+[cH, cL, cC, cT] = request.security(syminfo.tickerid, biasTF,
+     [high[1], low[1], close[1], time[1]], lookahead = barmerge.lookahead_off)
+
+// "newBar" = une NOUVELLE bougie clôturée de la bias TF est disponible.
+newBar = not na(cT) and cT != nz(cT[1], -1)
+
+// =============================================================================
+//  FLAGS D'ÉVÉNEMENTS (séries, réinitialisés chaque barre du graphique)
+//  -> servent aux alertcondition, labels, et changements de fond.
+// =============================================================================
+bool evBullIfvg  = false   // nouvel IFVG bullish confirmé
+bool evBearIfvg  = false   // nouvel IFVG bearish confirmé
+bool evBiasBull  = false   // biais passé à bullish
+bool evBiasBear  = false   // biais passé à bearish
+bool evBullInval = false   // IFVG bullish invalidé
+bool evBearInval = false   // IFVG bearish invalidé
+
+// =============================================================================
+//  MOTEUR : exécuté UNE FOIS par bougie clôturée de la bias TF.
+// =============================================================================
+if newBar
+    // ---- 0) Snapshot pour la détection des changements de biais -----------
+    string prevBias = biasState
+    int    winSeq   = -1      // origin seq de l'IFVG "gagnant" ce pas
+    string winKind  = na      // polarité de l'IFVG gagnant
+    float  winBot   = na
+    float  winTop   = na
+    int    winTime  = na
+
+    // ---- 1) DÉTECTION D'UN NOUVEAU FVG (3 bougies clôturées) --------------
+    //  Bougie [0] = bougie qui vient de clôturer (cH/cL/cC).
+    //  Bougie [2] = pH2 / pL2 (2 bougies plus tôt).
+    //  Note : le nouveau FVG n'est ajouté qu'APRÈS les contrôles d'inversion
+    //  (étapes 2/3). De toute façon, il est mathématiquement impossible qu'un
+    //  FVG s'inverse sur sa propre bougie de création (voir EXPLICATION).
+    bool   hasNew = false
+    string nKind  = na
+    float  nBot   = na
+    float  nTop   = na
+    if barsSeen >= 2
+        if cL > pH2
+            // Bullish FVG : low[0] > high[2]  -> bottom = high[2], top = low[0]
+            float sz = cL - pH2
+            if (not useMinSize) or sz >= minTicks * syminfo.mintick
+                hasNew := true
+                nKind  := "bull"
+                nBot   := pH2
+                nTop   := cL
+        else if cH < pL2
+            // Bearish FVG : high[0] < low[2]  -> bottom = high[0], top = low[2]
+            float sz = pL2 - cH
+            if (not useMinSize) or sz >= minTicks * syminfo.mintick
+                hasNew := true
+                nKind  := "bear"
+                nBot   := cH
+                nTop   := pL2
+
+    // ---- 2) INVERSION DES FVG ACTIFS (FVG -> IFVG) -----------------------
+    //  Bullish FVG cassé par le BAS  (close < bottom) -> Bearish IFVG (orange)
+    //  Bearish FVG cassé par le HAUT (close > top)    -> Bullish IFVG (bleu)
+    //  Confirmation STRICTE à la clôture (cC). Jamais de mèche.
+    //  On itère du plus récent au plus ancien pour pouvoir retirer en place.
+    int i = array.size(fvgs) - 1
+    while i >= 0
+        FVG f = array.get(fvgs, i)
+        bool   converted = false
+        string newKind   = na
+        if f.kind == "bull" and cC < f.bottom
+            converted := true
+            newKind   := "bear"
+        else if f.kind == "bear" and cC > f.top
+            converted := true
+            newKind   := "bull"
+
+        if converted
+            // Box de l'IFVG (mêmes bornes EXACTES que le FVG d'origine).
+            box bx = na
+            if showBoxes
+                color ifCol = newKind == "bull" ? colBull : colBear
+                color ifBg  = newKind == "bull" ? ifBgBull : ifBgBear
+                bx := box.new(bar_index, f.top, bar_index, f.bottom,
+                     xloc = xloc.bar_index, border_color = color.new(ifCol, 25),
+                     bgcolor = ifBg, extend = extend.none)
+
+            // Label de confirmation (jamais buy/sell).
+            if showLabels
+                if newKind == "bull"
+                    label.new(bar_index, f.bottom, "Bullish IFVG confirmed",
+                         xloc = xloc.bar_index, style = label.style_label_up,
+                         color = colBull, textcolor = color.white, size = size.small)
+                else
+                    label.new(bar_index, f.top, "Bearish IFVG confirmed",
+                         xloc = xloc.bar_index, style = label.style_label_down,
+                         color = colBear, textcolor = color.white, size = size.small)
+
+            // Création de l'IFVG (statut actif).
+            IFVG ifv = IFVG.new(newKind, f.seq, f.bottom, f.top, cT, true, bx)
+            array.push(ifvgs, ifv)
+
+            // Limitation du nombre d'IFVG affichés.
+            while array.size(ifvgs) > maxBoxes
+                IFVG old = array.shift(ifvgs)
+                if not na(old.bx)
+                    box.delete(old.bx)
+
+            // Événements + sélection du "gagnant" (FVG d'origine le plus récent).
+            if newKind == "bull"
+                evBullIfvg := true
+            else
+                evBearIfvg := true
+            if f.seq >= winSeq
+                winSeq  := f.seq
+                winKind := newKind
+                winBot  := f.bottom
+                winTop  := f.top
+                winTime := cT
+
+            // On retire le FVG d'origine de la liste active (et sa box).
+            if not na(f.bx)
+                box.delete(f.bx)
+            array.remove(fvgs, i)
+        i -= 1
+
+    // ---- 2bis) MISE À JOUR DU BIAIS (uniquement si inversion ce pas) ------
+    if winSeq >= 0
+        biasState    := winKind
+        hadIfvg      := true
+        lastIfvgKind := winKind
+        lastIfvgBot  := winBot
+        lastIfvgTop  := winTop
+        lastIfvgTime := winTime
+        lastIfvgStat := "active"
+        lastIfvgSeq  := winSeq
+        if biasState != prevBias
+            if biasState == "bull"
+                evBiasBull := true
+            else
+                evBiasBear := true
+
+    // ---- 3) INVALIDATION DES IFVG ACTIFS (NE CHANGE PAS LE BIAIS) ---------
+    //  Bullish IFVG bleu invalidé si close < bottom.
+    //  Bearish IFVG orange invalidé si close > top.
+    int j = array.size(ifvgs) - 1
+    while j >= 0
+        IFVG g = array.get(ifvgs, j)
+        if g.active
+            bool inval = false
+            if g.kind == "bull" and cC < g.bottom
+                inval := true
+            else if g.kind == "bear" and cC > g.top
+                inval := true
+            if inval
+                g.active := false
+                if g.kind == "bull"
+                    evBullInval := true
+                else
+                    evBearInval := true
+                // Si c'est le dernier IFVG (celui qui porte le biais) : on
+                // marque sa zone comme invalidée. Le BIAIS reste inchangé.
+                if g.originSeq == lastIfvgSeq
+                    lastIfvgStat := "invalidated"
+                // Option : masquer la box invalidée.
+                if not showInvalBox and not na(g.bx)
+                    box.delete(g.bx)
+                    g.bx := na
+        j -= 1
+
+    // ---- 4) AJOUT DU NOUVEAU FVG (différé après inversion/invalidation) ---
+    if hasNew
+        seqCounter += 1
+        box fbx = na
+        if drawPreFVG
+            fbx := box.new(bar_index, nTop, bar_index, nBot, xloc = xloc.bar_index,
+                 border_color = color.new(color.gray, 45), bgcolor = fvgBg, extend = extend.none)
+        FVG nf = FVG.new(nKind, seqCounter, nBot, nTop, cT, fbx)
+        array.push(fvgs, nf)
+        // Sécurité : on borne la liste des FVG actifs en attente.
+        while array.size(fvgs) > 100
+            FVG drop = array.shift(fvgs)
+            if not na(drop.bx)
+                box.delete(drop.bx)
+
+    // ---- 5) MISE À JOUR DU REGISTRE À DÉCALAGE ---------------------------
+    pH2 := pH1
+    pH1 := cH
+    pL2 := pL1
+    pL1 := cL
+    barsSeen += 1
+
+// =============================================================================
+//  EXTENSION DES BOXES VERS LA DROITE (chaque barre du graphique)
+//  -> uniquement pour les zones ACTIVES ; les zones invalidées sont figées.
+// =============================================================================
+if showBoxes
+    for k = 0 to array.size(ifvgs) - 1
+        IFVG g = array.get(ifvgs, k)
+        if not na(g.bx) and g.active
+            box.set_right(g.bx, bar_index)
+if drawPreFVG
+    for k = 0 to array.size(fvgs) - 1
+        FVG f = array.get(fvgs, k)
+        if not na(f.bx)
+            box.set_right(f.bx, bar_index)
+
+// =============================================================================
+//  FOND COLORÉ SELON LE BIAIS (optionnel)
+// =============================================================================
+bool showNeutralBg = hadIfvg or neutralBeforeFirst
+color bgCol = biasState == "bull" ? color.new(color.green, 90) :
+     biasState == "bear" ? color.new(color.orange, 90) :
+     showNeutralBg ? color.new(color.gray, 93) : na
+bgcolor(showBg ? bgCol : na, title = "Bias background")
+
+// =============================================================================
+//  TABLEAU D'INFORMATION (haut à droite)
+// =============================================================================
+// Avertissement si la bias TF est plus PETITE que la TF du graphique
+// (l'indicateur est conçu pour un biais HTF >= timeframe du graphique).
+bool tfWarn = timeframe.in_seconds(biasTF) < timeframe.in_seconds(timeframe.period)
+
+f_biasTxt() =>
+    biasState == "bull" ? "Bullish" :
+     biasState == "bear" ? "Bearish" :
+     neutralBeforeFirst ? "Neutral" : "Undefined"
+
+f_biasColor() =>
+    biasState == "bull" ? colBull :
+     biasState == "bear" ? colBear : color.gray
+
+var table tb = table.new(position.top_right, 2, 7, border_width = 1,
+     frame_color = color.new(color.gray, 50), frame_width = 1)
+
+if showTable and barstate.islast
+    string tfTxt = (tfOpt == "Current chart timeframe" ? timeframe.period : biasTF) +
+         (tfWarn ? "  ⚠<chartTF" : "")
+    string lastIfTxt = lastIfvgKind == "bull" ? "Bullish IFVG" :
+         lastIfvgKind == "bear" ? "Bearish IFVG" : "None"
+    string statTxt = lastIfvgStat == "na" ? "—" : (lastIfvgStat == "active" ? "Active" : "Invalidated")
+    string zoneTxt = hadIfvg ?
+         str.tostring(lastIfvgBot, format.mintick) + " → " + str.tostring(lastIfvgTop, format.mintick) : "—"
+    string timeTxt = na(lastIfvgTime) ? "—" :
+         str.format_time(lastIfvgTime, "yyyy-MM-dd HH:mm", syminfo.timezone)
+    string closeTxt = na(cC) ? "—" : str.tostring(cC, format.mintick)
+
+    color hdrBg = color.new(color.gray, 80)
+    color valBg = color.new(color.gray, 92)
+
+    table.cell(tb, 0, 0, "Timeframe",   text_color = color.white, text_size = size.small, bgcolor = hdrBg, text_halign = text.align_left)
+    table.cell(tb, 1, 0, tfTxt,         text_color = color.white, text_size = size.small, bgcolor = valBg)
+
+    table.cell(tb, 0, 1, "Bias",        text_color = color.white, text_size = size.small, bgcolor = hdrBg, text_halign = text.align_left)
+    table.cell(tb, 1, 1, f_biasTxt(),   text_color = color.white, text_size = size.small, bgcolor = color.new(f_biasColor(), 35))
+
+    table.cell(tb, 0, 2, "Last IFVG",   text_color = color.white, text_size = size.small, bgcolor = hdrBg, text_halign = text.align_left)
+    table.cell(tb, 1, 2, lastIfTxt,     text_color = color.white, text_size = size.small, bgcolor = valBg)
+
+    table.cell(tb, 0, 3, "Zone status", text_color = color.white, text_size = size.small, bgcolor = hdrBg, text_halign = text.align_left)
+    table.cell(tb, 1, 3, statTxt,       text_color = color.white, text_size = size.small, bgcolor = valBg)
+
+    table.cell(tb, 0, 4, "Zone price",  text_color = color.white, text_size = size.small, bgcolor = hdrBg, text_halign = text.align_left)
+    table.cell(tb, 1, 4, zoneTxt,       text_color = color.white, text_size = size.small, bgcolor = valBg)
+
+    table.cell(tb, 0, 5, "Confirmed at",text_color = color.white, text_size = size.small, bgcolor = hdrBg, text_halign = text.align_left)
+    table.cell(tb, 1, 5, timeTxt,       text_color = color.white, text_size = size.small, bgcolor = valBg)
+
+    table.cell(tb, 0, 6, "Last close",  text_color = color.white, text_size = size.small, bgcolor = hdrBg, text_halign = text.align_left)
+    table.cell(tb, 1, 6, closeTxt,      text_color = color.white, text_size = size.small, bgcolor = valBg)
+
+// =============================================================================
+//  ALERTES
+//  Les flags d'événements ne deviennent vrais que sur la barre où une nouvelle
+//  bougie de la bias TF a clôturé -> alertes uniquement à la clôture confirmée.
+// =============================================================================
+alertcondition(evBullIfvg,  title = "New bullish IFVG confirmed", message = "HTF iFVG: nouveau Bullish IFVG confirmé")
+alertcondition(evBearIfvg,  title = "New bearish IFVG confirmed", message = "HTF iFVG: nouveau Bearish IFVG confirmé")
+alertcondition(evBiasBull,  title = "Bias changed to bullish",    message = "HTF iFVG: biais passé à BULLISH")
+alertcondition(evBiasBear,  title = "Bias changed to bearish",    message = "HTF iFVG: biais passé à BEARISH")
+alertcondition(evBullInval, title = "Bullish IFVG invalidated",   message = "HTF iFVG: Bullish IFVG invalidé")
+alertcondition(evBearInval, title = "Bearish IFVG invalidated",   message = "HTF iFVG: Bearish IFVG invalidé")
+
+// =============================================================================
+//  EXPLICATION DE LA LOGIQUE (résumé)
+// -----------------------------------------------------------------------------
+//  1) FVG (wick-to-wick, 3 bougies closes) :
+//       Bullish FVG : low[0] > high[2]   -> bottom = high[2], top = low[0]
+//       Bearish FVG : high[0] < low[2]   -> bottom = high[0], top = low[2]
+//
+//  2) IFVG (inversion confirmée à la CLÔTURE, mêmes bornes que le FVG) :
+//       Bullish FVG, close < bottom -> Bearish IFVG (orange)  => biais bearish
+//       Bearish FVG, close > top    -> Bullish IFVG (bleu)    => biais bullish
+//
+//  3) Invalidation d'un IFVG ACTIF (ne change PAS le biais) :
+//       Bullish IFVG, close < bottom -> invalidé (box figée/masquée)
+//       Bearish IFVG, close > top    -> invalidé (box figée/masquée)
+//
+//  RÈGLE DE BIAIS : le dernier IFVG confirmé à la clôture définit le biais.
+//  Le biais persiste jusqu'à confirmation d'un IFVG OPPOSÉ. Une simple
+//  invalidation ne renverse pas le biais.
+//
+//  TIE-BREAK (plusieurs inversions sur la même bougie) : le biais final est
+//  donné par l'IFVG issu du FVG d'origine le plus RÉCENT (seq le plus élevé) ;
+//  en cas d'égalité (impossible car seq unique), le dernier traité gagne.
+//
+//  CAS "créé & inversé sur la même bougie" : impossible par construction.
+//  Pour un bullish FVG, bottom = high[2] et low[0] > high[2] => close >= low[0]
+//  > bottom, donc close < bottom est exclu sur la bougie de création
+//  (symétrique pour le bearish FVG). Un FVG ne peut s'inverser qu'à partir des
+//  bougies CLÔTURÉES suivantes.
+//
+//  NON-REPAINT : tout est calculé à partir de la DERNIÈRE bougie CLÔTURÉE de la
+//  bias TF (lecture décalée [1] + lookahead_off). Aucune bougie en cours, aucun
+//  futur, aucun barstate.isconfirmed dans request.security.
+// =============================================================================
