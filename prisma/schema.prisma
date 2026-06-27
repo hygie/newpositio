@@ -1,0 +1,180 @@
+// Hyperliquid HTF iFVG Bias Dashboard — schéma de données.
+//
+// MVP : SQLite (datasource ci-dessous). Pour un déploiement VPS, basculer
+// `provider` sur "postgresql" et fournir un DATABASE_URL Postgres. Les enums
+// sont volontairement modélisés en String (compatibles SQLite ET Postgres)
+// avec des valeurs contraintes côté application (src/lib/bias/ifvg-engine.ts).
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// =========================================================================
+// Asset — un marché surveillé (top 20 par market cap, ou fallback volume/OI).
+// =========================================================================
+model Asset {
+  id              String   @id @default(cuid())
+  symbol          String   @unique // ticker Hyperliquid affiché (ex: "BTC")
+  name            String // nom lisible (ex: "Bitcoin")
+  hyperliquidCoin String // identifiant exact "coin" côté Hyperliquid
+  coingeckoId     String? // id CoinGecko mappé (null si non résolu)
+  marketType      String   @default("perp") // perp | spot
+  marketCap       Float?
+  marketCapRank   Int?
+  price           Float?
+  volume24h       Float?
+  openInterest    Float?
+  // coingecko_market_cap | hyperliquid_volume | hyperliquid_open_interest
+  rankingSource   String   @default("coingecko_market_cap")
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  candles      Candle[]
+  fvgs         Fvg[]
+  ifvgs        Ifvg[]
+  biasStates   BiasState[]
+  biasSnapshot BiasSnapshot?
+
+  @@index([marketCapRank])
+  @@index([isActive])
+}
+
+// =========================================================================
+// Candle — OHLCV par timeframe. Seules les bougies clôturées (isClosed=true)
+// sont utilisées pour calculer FVG / IFVG / biais.
+// =========================================================================
+model Candle {
+  id        String   @id @default(cuid())
+  assetId   String
+  timeframe String // 1w | 1d | 4h | 1h
+  openTime  BigInt // ms epoch — début de bougie
+  closeTime BigInt // ms epoch — fin théorique de bougie
+  open      Float
+  high      Float
+  low       Float
+  close     Float
+  volume    Float    @default(0)
+  isClosed  Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@unique([assetId, timeframe, openTime])
+  @@index([assetId, timeframe, openTime])
+}
+
+// =========================================================================
+// Fvg — Fair Value Gap classique (wick-to-wick), détecté sur 3 bougies
+// clôturées. status: active tant qu'il n'est pas converti en IFVG.
+// =========================================================================
+model Fvg {
+  id                   String   @id @default(cuid())
+  assetId              String
+  timeframe            String
+  type                 String // bullish | bearish
+  bottom               Float
+  top                  Float
+  createdAtCandleTime  BigInt // openTime de la 3e bougie du pattern
+  status               String   @default("active") // active | converted
+  convertedAtCandleTime BigInt?
+  convertedToIfvgType  String? // bullish | bearish | null
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@unique([assetId, timeframe, type, createdAtCandleTime])
+  @@index([assetId, timeframe])
+}
+
+// =========================================================================
+// Ifvg — FVG inversé : reprend EXACTEMENT les bornes du FVG d'origine et
+// change de polarité. Confirmé uniquement à la clôture.
+// =========================================================================
+model Ifvg {
+  id                     String   @id @default(cuid())
+  assetId                String
+  timeframe              String
+  type                   String // bullish | bearish (polarité inversée)
+  originalFvgType        String // bullish | bearish (polarité du FVG d'origine)
+  originalFvgId          String // référence logique du FVG converti
+  bottom                 Float // = bornes du FVG d'origine
+  top                    Float
+  confirmationTime       BigInt // openTime de la bougie de confirmation
+  status                 String   @default("active") // active | invalidated
+  invalidatedAtCandleTime BigInt?
+  createdAt              DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@unique([assetId, timeframe, originalFvgId])
+  @@index([assetId, timeframe, confirmationTime])
+}
+
+// =========================================================================
+// BiasState — état de biais courant par (asset, timeframe).
+// =========================================================================
+model BiasState {
+  id             String   @id @default(cuid())
+  assetId        String
+  timeframe      String // 1w | 1d | 4h | 1h
+  bias           String   @default("neutral") // bullish | bearish | neutral
+  lastIfvgId     String?
+  lastIfvgType   String? // bullish | bearish | null
+  lastIfvgTime   BigInt?
+  lastIfvgBottom Float?
+  lastIfvgTop    Float?
+  lastIfvgStatus String? // active | invalidated | null
+  lastClose      Float?
+  updatedAt      DateTime @updatedAt
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@unique([assetId, timeframe])
+  @@index([assetId])
+}
+
+// =========================================================================
+// BiasSnapshot — résumé multi-timeframe le plus récent par asset.
+// =========================================================================
+model BiasSnapshot {
+  id                  String   @id @default(cuid())
+  timestamp           DateTime @default(now())
+  assetId             String   @unique
+  weeklyBias          String   @default("neutral")
+  dailyBias           String   @default("neutral")
+  h4Bias              String   @default("neutral")
+  h1Bias              String   @default("neutral")
+  weeklyLastIfvgStatus String?
+  dailyLastIfvgStatus  String?
+  h4LastIfvgStatus     String?
+  h1LastIfvgStatus     String?
+  alignmentScore      Int      @default(0)
+  alignmentLabel      String   @default("Mixed / neutral")
+  createdAt           DateTime @default(now())
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+}
+
+// =========================================================================
+// JobRun — journal d'exécution des jobs (santé / fraîcheur des données).
+// =========================================================================
+model JobRun {
+  id         String   @id @default(cuid())
+  job        String // universe | candles | bias | refresh-all
+  status     String // success | error | running
+  startedAt  DateTime @default(now())
+  finishedAt DateTime?
+  message    String?
+  meta       String? // JSON sérialisé (compteurs, warnings, source ranking)
+
+  @@index([job, startedAt])
+}

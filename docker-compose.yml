@@ -1,0 +1,81 @@
+# =========================================================================
+# Hyperliquid HTF iFVG Bias Dashboard — docker-compose.
+#
+# Par défaut : SQLite (correspond au provider de prisma/schema.prisma), avec
+# deux services partageant le même volume :
+#   - web    : le dashboard (Next.js) + API + refresh manuel
+#   - worker : le scheduler de fond (refresh périodique des candles + biais)
+#
+# Pour un déploiement VPS robuste, préférer Postgres : décommenter le service
+# `db`, basculer DATABASE_URL, et passer le provider de prisma/schema.prisma à
+# "postgresql" (voir README, section Déploiement).
+#
+# Derrière Caddy / Nginx : reverse-proxy vers web:3000.
+# =========================================================================
+
+services:
+  web:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: "file:/app/data/dev.db"
+      HYPERLIQUID_API_URL: "https://api.hyperliquid.xyz/info"
+      COINGECKO_API_KEY: "${COINGECKO_API_KEY:-}"
+      COINGECKO_API_TIER: "${COINGECKO_API_TIER:-demo}"
+      COINGECKO_VS_CURRENCY: "usd"
+      COINGECKO_ORDER: "market_cap_desc"
+      MARKET_CAP_SOURCE: "${MARKET_CAP_SOURCE:-coingecko}"
+      MAX_ASSETS: "20"
+      ENABLE_PERPS: "true"
+      ENABLE_SPOT: "false"
+      REFRESH_TOKEN: "${REFRESH_TOKEN:-}"
+    volumes:
+      - ifvg-data:/app/data
+    # Le worker partage la même base SQLite (volume ci-dessous).
+    # depends_on: [db]   # <- décommenter avec Postgres
+
+  worker:
+    build: .
+    restart: unless-stopped
+    command: ["npm", "run", "worker"]
+    environment:
+      DATABASE_URL: "file:/app/data/dev.db"
+      HYPERLIQUID_API_URL: "https://api.hyperliquid.xyz/info"
+      COINGECKO_API_KEY: "${COINGECKO_API_KEY:-}"
+      COINGECKO_API_TIER: "${COINGECKO_API_TIER:-demo}"
+      COINGECKO_VS_CURRENCY: "usd"
+      COINGECKO_ORDER: "market_cap_desc"
+      MARKET_CAP_SOURCE: "${MARKET_CAP_SOURCE:-coingecko}"
+      MAX_ASSETS: "20"
+      ENABLE_PERPS: "true"
+      ENABLE_SPOT: "false"
+    volumes:
+      - ifvg-data:/app/data
+    # depends_on: [db]   # <- décommenter avec Postgres
+
+  # --- Option Postgres (VPS) -------------------------------------------------
+  # 1) provider = "postgresql" dans prisma/schema.prisma
+  # 2) DATABASE_URL ci-dessous pour web ET worker :
+  #      postgresql://ifvg:ifvg@db:5432/ifvg?schema=public
+  # 3) décommenter ce service + les depends_on ci-dessus.
+  #
+  # db:
+  #   image: postgres:16-alpine
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_USER: ifvg
+  #     POSTGRES_PASSWORD: ifvg
+  #     POSTGRES_DB: ifvg
+  #   volumes:
+  #     - ifvg-pg:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U ifvg"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+
+volumes:
+  ifvg-data:
+  # ifvg-pg:
