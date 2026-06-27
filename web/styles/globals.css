@@ -1,0 +1,61 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* System font stacks — no network dependency at build time. */
+    --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+      Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+
+    /* Premium, sober financial SaaS palette — off-white background,
+       graphite/indigo accent, muted semantic tones. */
+    --background: 210 20% 98%;
+    --foreground: 222 30% 12%;
+    --surface: 0 0% 100%;
+
+    --muted: 215 20% 95%;
+    --muted-foreground: 215 16% 42%;
+
+    --primary: 223 47% 20%;
+    --primary-foreground: 210 40% 98%;
+
+    --accent: 226 57% 33%;
+    --accent-foreground: 210 40% 98%;
+
+    --border: 214 20% 90%;
+    --input: 214 20% 88%;
+    --ring: 226 57% 33%;
+
+    --warning: 38 70% 45%;
+    --danger: 350 45% 48%;
+    --success: 158 45% 35%;
+
+    --radius: 0.65rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "rlig" 1, "calt" 1, "tnum" 1;
+  }
+
+  /* Tabular figures for all numeric data. */
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .card-grid {
+    @apply grid gap-4 sm:grid-cols-2 lg:grid-cols-3;
+  }
+
+  .section-label {
+    @apply text-xs font-medium uppercase tracking-wider text-muted-foreground;
+  }
+}

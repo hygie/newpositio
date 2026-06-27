@@ -1,0 +1,16 @@
+# Positio pipeline — Python CLI image.
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# System deps for psycopg are bundled by psycopg[binary]; keep image slim.
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+COPY pipeline/pyproject.toml ./pipeline/pyproject.toml
+COPY pipeline/positio_pipeline ./pipeline/positio_pipeline
+COPY pipeline/README.md ./pipeline/README.md
+
+RUN pip install --no-cache-dir -e ./pipeline
+
+# Default command is overridden by docker-compose (kept alive for exec/cron).
+CMD ["positio", "--help"]

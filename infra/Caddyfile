@@ -1,0 +1,29 @@
+# Positio reverse proxy. Replace positio.example.com with your domain.
+# Caddy obtains and renews TLS certificates automatically.
+#
+# Enable with: docker compose -f infra/docker-compose.yml --profile proxy up -d
+
+positio.example.com {
+	encode zstd gzip
+
+	# Security headers (sober defaults).
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy web:3000
+
+	log {
+		output stdout
+		format console
+	}
+}
+
+# Local / IP fallback (no TLS). Comment out in production.
+:80 {
+	reverse_proxy web:3000
+}

@@ -1,0 +1,82 @@
+# Positio — production stack. Bring up with:
+#   docker compose -f infra/docker-compose.yml up -d --build
+# Then initialise (see docs/DEPLOYMENT.md):
+#   docker compose -f infra/docker-compose.yml exec pipeline positio db migrate
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-positio}
+      POSTGRES_USER: ${POSTGRES_USER:-positio}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-positio}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-positio} -d ${POSTGRES_DB:-positio}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [positio]
+
+  web:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-positio}:${POSTGRES_PASSWORD:-positio}@postgres:5432/${POSTGRES_DB:-positio}
+      DATA_SOURCE: ${DATA_SOURCE:-mock}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-http://localhost:3000}
+      ADMIN_SECRET: ${ADMIN_SECRET:-change-me-admin-secret}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [positio]
+    # Exposed directly for local use; Caddy proxies it in production.
+    ports:
+      - "3000:3000"
+
+  pipeline:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.pipeline
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-positio}:${POSTGRES_PASSWORD:-positio}@postgres:5432/${POSTGRES_DB:-positio}
+      CFTC_BASE_URL: ${CFTC_BASE_URL:-https://publicreporting.cftc.gov/resource}
+      CFTC_APP_TOKEN: ${CFTC_APP_TOKEN:-}
+      CFTC_USE_PUBLIC_API: ${CFTC_USE_PUBLIC_API:-true}
+      PRICE_PROVIDER: ${PRICE_PROVIDER:-none}
+      DATABENTO_API_KEY: ${DATABENTO_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [positio]
+    # Long-running container kept alive so you can exec CLI commands and cron.
+    command: ["tail", "-f", "/dev/null"]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    profiles: ["proxy"] # enable with: --profile proxy
+    depends_on: [web]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [positio]
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  positio:
+    driver: bridge
